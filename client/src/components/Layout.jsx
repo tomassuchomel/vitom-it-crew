@@ -32,6 +32,7 @@ const NAV = [
   { to: '/ai',        label: 'AI Coach',           icon: '🤖', requireSeeAll: true },
   { to: '/team',      label: 'Tým',                icon: '👥' },
   { to: '/scoreboard',label: 'Skóre',              icon: '🏆' },
+  { to: '/skoleni-admin', label: 'Školení',        icon: '🎓', requireAdmin: true },
   { to: '/admin',     label: 'Admin',              icon: '⚙️', requireAdmin: true },
 ];
 

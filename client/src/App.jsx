@@ -26,6 +26,11 @@ import Meetings from './pages/Meetings.jsx';
 import MZV from './pages/MZV.jsx';
 import Napadnik from './pages/Napadnik.jsx';
 import NapadnikForm from './pages/NapadnikForm.jsx';
+import Trainings from './pages/Trainings.jsx';
+import TrainingDetail from './pages/TrainingDetail.jsx';
+import TrainingParticipant from './pages/TrainingParticipant.jsx';
+import TrainingLanding from './pages/public/TrainingLanding.jsx';
+import TrainingMe from './pages/public/TrainingMe.jsx';
 import UpdatePrompt from './components/UpdatePrompt.jsx';
 
 function ProtectedRoutes() {
@@ -68,6 +73,9 @@ function ProtectedRoutes() {
         <Route path="/ai" element={<AIPage />} />
         <Route path="/team" element={<TeamPage />} />
         <Route path="/scoreboard" element={<Scoreboard />} />
+        <Route path="/skoleni-admin" element={<Trainings />} />
+        <Route path="/skoleni-admin/:id" element={<TrainingDetail />} />
+        <Route path="/skoleni-admin/:id/ucastnik/:pid" element={<TrainingParticipant />} />
         <Route path="/admin" element={<Admin />} />
         <Route path="/profile" element={<Profile />} />
         <Route path="*" element={<Navigate to="/" replace />} />
@@ -84,6 +92,9 @@ export default function App() {
           <Route path="/login" element={<Login />} />
           {/* Veřejný formulář Nápadníku — bez přihlášení, samostatná stránka. */}
           <Route path="/napadnik-form" element={<NapadnikForm />} />
+          {/* Veřejný flow školení — bez přihlášení, identifikace mailem + osobní token. */}
+          <Route path="/skoleni/:slug" element={<TrainingLanding />} />
+          <Route path="/skoleni/:slug/me/:token" element={<TrainingMe />} />
           <Route path="/*" element={<ProtectedRoutes />} />
         </Routes>
         {/* PWA — když SW najde novou verzi, ukáže toast „Aktualizovat". */}

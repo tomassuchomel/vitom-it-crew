@@ -44,6 +44,7 @@ import meetingsRoutes from './routes/meetings.js';
 import mzvRoutes from './routes/mzv.js';
 import adminServerRoutes from './routes/admin-server.js';
 import deployRoutes from './routes/deploy.js';
+import trainingsRoutes, { publicRouter as trainingsPublicRoutes } from './routes/trainings.js';
 import { recordError } from './errorBuffer.js';
 import { errorHandler } from './errorHandler.js';
 import { requireMcpAuth, handleMcpRequest } from './mcp/index.js';
@@ -99,6 +100,10 @@ app.use('/api/due-change-requests', dueChangeRequestsRoutes);
 app.use('/api/mcp-tokens', mcpTokensRoutes);
 app.use('/api/meetings', meetingsRoutes);
 app.use('/api/mzv', mzvRoutes);
+// Veřejné training endpointy MUSÍ být PŘED admin `/api/trainings` mountem,
+// aby `/public/:slug/*` nezachytil admin `/:id` handler.
+app.use('/api/trainings/public', trainingsPublicRoutes);
+app.use('/api/trainings', trainingsRoutes);
 app.use('/api/admin/server', adminServerRoutes);
 
 // MCP server — /mcp přes Streamable HTTP + Bearer auth (MCP_AUTH_TOKEN).

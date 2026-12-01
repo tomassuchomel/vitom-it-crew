@@ -363,6 +363,27 @@ export const aiAgent = {
   status:           (taskId) => api.get(`/tasks/${taskId}/ai-status`).then(r => r.data),
 };
 
+// Školení — admin kampaně + veřejný flow. Backend server/src/routes/trainings.js.
+// Veřejný flow NEPOSÍLÁ X-Team-Id (nemá smysl) ani JWT cookie z běžné appky —
+// autentizace je přes training-specific cookie `tr_sess_<pid>`.
+export const trainings = {
+  // Admin
+  list:          () => api.get('/trainings').then(r => r.data),
+  create:        (payload) => api.post('/trainings', payload).then(r => r.data),
+  get:           (id) => api.get(`/trainings/${id}`).then(r => r.data),
+  update:        (id, payload) => api.patch(`/trainings/${id}`, payload).then(r => r.data),
+  remove:        (id) => api.delete(`/trainings/${id}`).then(r => r.data),
+  participant:   (id, pid) => api.get(`/trainings/${id}/participants/${pid}`).then(r => r.data),
+  invite:        (id, payload) => api.post(`/trainings/${id}/invite`, payload).then(r => r.data),
+  // Veřejné
+  start:         (slug, email) => api.post(`/trainings/public/${slug}/start`, { email }).then(r => r.data),
+  me:            (slug, token) => api.get(`/trainings/public/${slug}/me/${token}`).then(r => r.data),
+  setPassword:   (slug, token, password) => api.post(`/trainings/public/${slug}/me/${token}/password`, { password }).then(r => r.data),
+  login:         (slug, token, password) => api.post(`/trainings/public/${slug}/me/${token}/login`, { password }).then(r => r.data),
+  save:          (slug, token, answers) => api.patch(`/trainings/public/${slug}/me/${token}`, { answers }).then(r => r.data),
+  submit:        (slug, token, task) => api.post(`/trainings/public/${slug}/me/${token}/submit/${task}`).then(r => r.data),
+};
+
 export const attachments = {
   list:   (taskId) => api.get(`/attachments/by-task/${taskId}`).then(r => r.data),
   upload: (taskId, files) => {
