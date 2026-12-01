@@ -26,13 +26,17 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { requireAuth, requireRole } from '../auth.js';
 import { query } from '../db.js';
-import { sendMail, buildIdeaEmailHtml } from '../mailer.js';
+import { sendMail } from '../mailer.js';
 
 const router = express.Router();
 const publicRouter = express.Router();
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
 const EMAIL_DOMAIN = '@vitom.cz';
+// Whitelist klíčů v `answers.self` a `answers.swot`. Cokoliv jiného se zahazuje,
+// aby nešlo přes PATCH zasunout do JSONB cizí data.
+const SELF_KEYS = ['role', 'strengths', 'weaknesses', 'opportunity', 'workingOn'];
+const SWOT_KEYS = ['s', 'w', 'o', 't'];
 
 // ─── Helpers ─────────────────────────────────────────────────────────────
 
@@ -40,12 +44,62 @@ function normalizeEmail(raw) {
   return String(raw || '').trim().toLowerCase();
 }
 
+// Striktnější než endsWith — zakazuje čárku/středník/mezeru (víc příjemců v jednom
+// stringu), uhlové závorky a uvozovky (injekce do mail hlavičky), víc zavináčů.
+// Max 64 znaků v localpart (RFC 5321).
 function isAllowedEmail(email) {
-  return email && email.endsWith(EMAIL_DOMAIN) && email.indexOf('@') > 0;
+  return typeof email === 'string'
+    && email.length <= 80
+    && /^[a-z0-9._+-]{1,64}@vitom\.cz$/.test(email);
 }
 
 function generateAccessToken() {
   return crypto.randomBytes(24).toString('base64url');
+}
+
+function sanitizeText(v, max = 5000) {
+  if (typeof v !== 'string') return '';
+  return v.slice(0, max);
+}
+
+function sanitizeSelf(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const out = {};
+  for (const k of SELF_KEYS) if (k in obj) out[k] = sanitizeText(obj[k]);
+  return out;
+}
+
+function sanitizeSwot(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const out = {};
+  for (const k of SWOT_KEYS) if (k in obj) out[k] = sanitizeText(obj[k], 8000);
+  return out;
+}
+
+function sanitizePlan(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr.slice(0, 50).map(row => ({
+    what: sanitizeText(row?.what, 2000),
+    due:  sanitizeText(row?.due, 20),
+  }));
+}
+
+// Jednoduchý in-memory rate limiter. Pro případ, kdy appka běží ve více instancích,
+// to nestačí — v produkci je ale jeden Node proces per VPS, takže OK.
+const rlBuckets = new Map();
+function rateLimit(key, max, windowMs) {
+  const now = Date.now();
+  const bucket = (rlBuckets.get(key) || []).filter(t => now - t < windowMs);
+  if (bucket.length >= max) {
+    return { ok: false, retryAfterSec: Math.ceil((windowMs - (now - bucket[0])) / 1000) };
+  }
+  bucket.push(now);
+  rlBuckets.set(key, bucket);
+  // Jednorázový GC, ať nám buckety nenakynou do nekonečna.
+  if (rlBuckets.size > 2000) {
+    for (const [k, v] of rlBuckets) if (v[v.length - 1] < now - windowMs) rlBuckets.delete(k);
+  }
+  return { ok: true };
 }
 
 function signSession(pid, slug) {
@@ -97,33 +151,54 @@ function participantPayload(p, training, authed) {
   };
 }
 
+// Vlastní HTML šablona pozvánky — původní .replace nad Nápadníkem nefungoval
+// (regex míjel CTA tag) a vedl uživatele na /napadnik.
+function buildTrainingInviteHtml({ training, url }) {
+  return `<!DOCTYPE html>
+<html><body style="font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; background: #eee9e4; padding: 24px; color: #1f3a40;">
+  <div style="max-width: 560px; margin: 0 auto; background: white; border-radius: 12px; padding: 24px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+    <div style="font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; color: #e72b78; font-weight: bold;">VITOM Školení</div>
+    <h2 style="margin: 12px 0 8px; color: #0c363e; font-size: 20px;">${escapeHtml(training.title)}</h2>
+    <p style="font-size: 14px; line-height: 1.5; color: #1f3a40; margin: 0 0 12px;">
+      Dostali jste pozvánku k vyplnění zpětné vazby a úkolů po školení.
+      Odkaz je <strong>osobní</strong> — nikomu ho neposílejte dál. Po prvním otevření
+      si nastavíš heslo, aby se k tvým odpovědím nikdo jiný nedostal.
+    </p>
+    <p style="font-size: 14px; line-height: 1.5; color: #1f3a40; margin: 0 0 20px;">
+      <strong>Termíny:</strong><br />
+      Sebehodnocení: ${formatCzDate(training.task1_deadline)}<br />
+      SWOT analýza: ${formatCzDate(training.task2_deadline)}
+    </p>
+    <a href="${url}" style="display: inline-block; background: #0c363e; color: white; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 14px;">Otevřít formulář →</a>
+    <div style="margin-top: 24px; padding-top: 12px; border-top: 1px solid #e2dcd3; font-size: 11px; color: #8a9b9f;">
+      Odkaz: <a href="${url}" style="color: #0c363e;">${url}</a>
+    </div>
+  </div>
+</body></html>`;
+}
+
 // Pošle účastníkovi mail s osobním odkazem (fire-and-forget).
 function sendInvite(email, training, token) {
   const base = process.env.APP_BASE_URL || process.env.CLIENT_URL || 'http://localhost:5173';
   const url = `${base}/skoleni/${training.slug}/me/${token}`;
-  const body = `
-    <p>Dostali jste pozvánku k vyplnění zpětné vazby a úkolů po školení
-    <strong>${escapeHtml(training.title)}</strong>.</p>
-    <p>Odkaz je osobní — nikomu ho neposílej dál. Po prvním otevření si nastavíš
-    heslo, aby se k tvým odpovědím nikdo jiný nedostal.</p>
-    <p><strong>Termíny:</strong><br />
-    Sebehodnocení: ${formatCzDate(training.task1_deadline)}<br />
-    SWOT analýza: ${formatCzDate(training.task2_deadline)}</p>
-  `;
-  const html = buildIdeaEmailHtml({ title: training.title, body })
-    .replace('VITOM Nápadník', 'VITOM Školení')
-    .replace(/href="[^"]+">([\s\S]*?Otevřít Nápadník)/, `href="${url}">Otevřít formulář`)
-    .replace(/Odkaz: <a href="[^"]+"[^>]*>[^<]+/, `Odkaz: <a href="${url}" style="color:#0c363e;">${url}`);
+  const html = buildTrainingInviteHtml({ training, url });
   sendMail({ to: email, subject: `Školení: ${training.title}`, html })
     .catch(err => console.warn('[mail/training-invite]', err.message));
 }
 
+// Prague timezone — v produkci (Docker/VPS) jede Node často v UTC a toLocaleString
+// by jinak posunul termíny o 1–2 h.
 function formatCzDate(iso) {
   try {
-    const d = new Date(iso);
-    const dow = ['ne', 'po', 'út', 'st', 'čt', 'pá', 'so'][d.getDay()];
-    return `${dow} ${d.getDate()}. ${d.getMonth() + 1}. ${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
-  } catch { return iso; }
+    return new Date(iso).toLocaleString('cs-CZ', {
+      timeZone: 'Europe/Prague',
+      weekday: 'short',
+      day: 'numeric',
+      month: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch { return String(iso || ''); }
 }
 
 function escapeHtml(s) {
@@ -176,6 +251,7 @@ router.post('/', async (req, res) => {
 
 router.get('/:id', async (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'not_found' });
   const t = await query('SELECT * FROM trainings WHERE id = $1', [id]);
   if (!t.rows[0]) return res.status(404).json({ error: 'not_found' });
   const p = await query(`
@@ -192,11 +268,20 @@ router.get('/:id', async (req, res) => {
 
 router.patch('/:id', async (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'not_found' });
   const { task1_deadline, task2_deadline, status } = req.body || {};
   const sets = [];
   const params = [];
-  if (task1_deadline) { params.push(new Date(task1_deadline)); sets.push(`task1_deadline = $${params.length}`); }
-  if (task2_deadline) { params.push(new Date(task2_deadline)); sets.push(`task2_deadline = $${params.length}`); }
+  if (task1_deadline) {
+    const d = new Date(task1_deadline);
+    if (isNaN(d.getTime())) return res.status(400).json({ error: 'validation', fields: { task1_deadline: 'Neplatný termín.' } });
+    params.push(d); sets.push(`task1_deadline = $${params.length}`);
+  }
+  if (task2_deadline) {
+    const d = new Date(task2_deadline);
+    if (isNaN(d.getTime())) return res.status(400).json({ error: 'validation', fields: { task2_deadline: 'Neplatný termín.' } });
+    params.push(d); sets.push(`task2_deadline = $${params.length}`);
+  }
   if (status && ['active', 'closed'].includes(status)) { params.push(status); sets.push(`status = $${params.length}`); }
   if (!sets.length) return res.status(400).json({ error: 'nothing_to_update' });
   params.push(id);
@@ -206,7 +291,9 @@ router.patch('/:id', async (req, res) => {
 });
 
 router.delete('/:id', async (req, res) => {
-  const r = await query('DELETE FROM trainings WHERE id = $1', [Number(req.params.id)]);
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'not_found' });
+  const r = await query('DELETE FROM trainings WHERE id = $1', [id]);
   if (!r.rowCount) return res.status(404).json({ error: 'not_found' });
   res.json({ ok: true });
 });
@@ -214,6 +301,9 @@ router.delete('/:id', async (req, res) => {
 router.get('/:id/participants/:pid', async (req, res) => {
   const id = Number(req.params.id);
   const pid = Number(req.params.pid);
+  if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(pid) || pid <= 0) {
+    return res.status(404).json({ error: 'not_found' });
+  }
   const r = await query(`
     SELECT p.*, t.title AS training_title, t.slug AS training_slug,
       t.task1_deadline, t.task2_deadline
@@ -240,18 +330,20 @@ router.get('/:id/participants/:pid', async (req, res) => {
 
 router.post('/:id/invite', async (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'not_found' });
   const t = await query('SELECT * FROM trainings WHERE id = $1 AND status = $2', [id, 'active']);
   if (!t.rows[0]) return res.status(404).json({ error: 'not_found' });
   const training = t.rows[0];
 
-  const { emails = [], userIds = [] } = req.body || {};
+  const emails = Array.isArray(req.body?.emails) ? req.body.emails.slice(0, 200) : [];
+  const userIds = Array.isArray(req.body?.userIds) ? req.body.userIds.slice(0, 200).map(Number).filter(Number.isInteger) : [];
   const rawEmails = new Set();
   for (const e of emails) {
     const norm = normalizeEmail(e);
     if (isAllowedEmail(norm)) rawEmails.add(norm);
   }
   if (userIds.length) {
-    const u = await query('SELECT email FROM users WHERE id = ANY($1::int[])', [userIds.map(Number)]);
+    const u = await query('SELECT email FROM users WHERE id = ANY($1::int[])', [userIds]);
     for (const row of u.rows) {
       const norm = normalizeEmail(row.email);
       if (isAllowedEmail(norm)) rawEmails.add(norm);
@@ -262,7 +354,8 @@ router.post('/:id/invite', async (req, res) => {
   const skipped = [];
   for (const email of rawEmails) {
     try {
-      // Upsert — pokud už existuje, vrátíme její token, znovu nepošleme (nebo pošleme?)
+      // Opakovaná pozvánka použije existující token (nikdy ho nepřegenerovává),
+      // aby se účastníkovi nerozbil link, co má v mailboxu. Mail ale pošleme znovu.
       let token = generateAccessToken();
       const existing = await query(
         'SELECT id, access_token FROM training_participants WHERE training_id = $1 AND email = $2',
@@ -295,6 +388,10 @@ publicRouter.post('/:slug/start', async (req, res) => {
   if (!isAllowedEmail(email)) {
     return res.status(400).json({ error: 'invalid_email', message: `Email musí být z domény ${EMAIL_DOMAIN}.` });
   }
+  // Rate-limit: max 5 pokusů za hodinu na IP+slug, ať nám někdo nespamuje mailboxy.
+  const rl = rateLimit(`start:${req.ip}:${slug}`, 5, 60 * 60 * 1000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', message: `Zkus to prosím za ${rl.retryAfterSec} s.` });
+
   const t = await query('SELECT * FROM trainings WHERE slug = $1 AND status = $2', [slug, 'active']);
   if (!t.rows[0]) return res.status(404).json({ error: 'not_found' });
   const training = t.rows[0];
@@ -353,6 +450,9 @@ publicRouter.get('/:slug/me/:token', async (req, res) => {
 publicRouter.post('/:slug/me/:token/password', async (req, res) => {
   const ctx = await loadParticipant(req.params.slug, req.params.token);
   if (!ctx) return res.status(404).json({ error: 'not_found' });
+  if (ctx.training.status === 'closed') {
+    return res.status(423).json({ error: 'training_closed', message: 'Kampaň je uzavřená.' });
+  }
   if (ctx.participant.password_hash) {
     return res.status(400).json({ error: 'password_already_set', message: 'Heslo už je nastavené, použij přihlášení.' });
   }
@@ -366,8 +466,15 @@ publicRouter.post('/:slug/me/:token/password', async (req, res) => {
 });
 
 publicRouter.post('/:slug/me/:token/login', async (req, res) => {
+  // Rate-limit proti brute-force hesla při znalosti odkazu. 10 pokusů za 5 minut.
+  const rl = rateLimit(`login:${req.params.token}`, 10, 5 * 60 * 1000);
+  if (!rl.ok) return res.status(429).json({ error: 'rate_limited', message: `Příliš mnoho pokusů. Zkus to za ${rl.retryAfterSec} s.` });
+
   const ctx = await loadParticipant(req.params.slug, req.params.token);
   if (!ctx) return res.status(404).json({ error: 'not_found' });
+  if (ctx.training.status === 'closed') {
+    return res.status(423).json({ error: 'training_closed', message: 'Kampaň je uzavřená.' });
+  }
   if (!ctx.participant.password_hash) {
     return res.status(400).json({ error: 'no_password', message: 'Nejdřív si nastav heslo.' });
   }
@@ -384,22 +491,34 @@ publicRouter.patch('/:slug/me/:token', async (req, res) => {
   if (!verifySession(req, ctx.participant.id, ctx.training.slug)) {
     return res.status(401).json({ error: 'unauthenticated' });
   }
+  if (ctx.training.status === 'closed') {
+    return res.status(423).json({ error: 'training_closed', message: 'Kampaň je uzavřená.' });
+  }
   const now = Date.now();
   const d1Locked = now > new Date(ctx.training.task1_deadline).getTime() || !!ctx.participant.task1_submitted_at;
   const d2Locked = now > new Date(ctx.training.task2_deadline).getTime() || !!ctx.participant.task2_submitted_at;
 
-  // Merge: client posílá částečný patch (intro, self, swot). Zachováme ta části,
-  // která jsou po deadline uzamčená, nedovolíme je přepsat.
-  const incoming = req.body?.answers || {};
+  // Merge: klient posílá částečný patch. Whitelist klíčů + typ string. Části, které
+  // jsou po deadline uzamčené, nejdou přepsat.
+  const incoming = req.body?.answers;
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    return res.status(400).json({ error: 'invalid_answers' });
+  }
   const current = ctx.participant.answers || {};
   const next = { ...current };
   if (!d1Locked) {
-    if ('intro' in incoming) next.intro = String(incoming.intro ?? '');
-    if ('self' in incoming) next.self = { ...(current.self || {}), ...(incoming.self || {}) };
+    if ('intro' in incoming) next.intro = sanitizeText(incoming.intro);
+    if ('self' in incoming) {
+      const s = sanitizeSelf(incoming.self);
+      if (s) next.self = { ...(current.self || {}), ...s };
+    }
   }
   if (!d2Locked) {
-    if ('swot' in incoming) next.swot = { ...(current.swot || {}), ...(incoming.swot || {}) };
-    if ('plan' in incoming) next.plan = Array.isArray(incoming.plan) ? incoming.plan.slice(0, 50) : [];
+    if ('swot' in incoming) {
+      const s = sanitizeSwot(incoming.swot);
+      if (s) next.swot = { ...(current.swot || {}), ...s };
+    }
+    if ('plan' in incoming) next.plan = sanitizePlan(incoming.plan);
   }
   await query('UPDATE training_participants SET answers = $1, updated_at = NOW() WHERE id = $2', [JSON.stringify(next), ctx.participant.id]);
   ctx.participant.answers = next;
@@ -412,18 +531,27 @@ publicRouter.post('/:slug/me/:token/submit/:task', async (req, res) => {
   if (!verifySession(req, ctx.participant.id, ctx.training.slug)) {
     return res.status(401).json({ error: 'unauthenticated' });
   }
+  if (ctx.training.status === 'closed') {
+    return res.status(423).json({ error: 'training_closed', message: 'Kampaň je uzavřená.' });
+  }
   const task = req.params.task;
   if (task !== '1' && task !== '2') return res.status(400).json({ error: 'invalid_task' });
   const col = task === '1' ? 'task1_submitted_at' : 'task2_submitted_at';
   const deadline = task === '1' ? ctx.training.task1_deadline : ctx.training.task2_deadline;
-  const alreadySubmitted = task === '1' ? ctx.participant.task1_submitted_at : ctx.participant.task2_submitted_at;
-  if (alreadySubmitted) return res.status(409).json({ error: 'already_submitted', message: 'Tento úkol jsi už odeslal.' });
   if (Date.now() > new Date(deadline).getTime()) {
     return res.status(423).json({ error: 'deadline_passed', message: 'Termín už uplynul.' });
   }
-  await query(`UPDATE training_participants SET ${col} = NOW(), updated_at = NOW() WHERE id = $1`, [ctx.participant.id]);
-  if (task === '1') ctx.participant.task1_submitted_at = new Date().toISOString();
-  else ctx.participant.task2_submitted_at = new Date().toISOString();
+  // Atomický lock: WHERE col IS NULL. Dva souběžné requesty → jeden projde, druhý 409.
+  // RETURNING dá timestamp přímo z DB, ne z JS Date.now (clock drift).
+  const r = await query(
+    `UPDATE training_participants SET ${col} = NOW(), updated_at = NOW()
+     WHERE id = $1 AND ${col} IS NULL
+     RETURNING ${col} AS submitted_at`,
+    [ctx.participant.id]
+  );
+  if (!r.rowCount) return res.status(409).json({ error: 'already_submitted', message: 'Tento úkol jsi už odeslal.' });
+  if (task === '1') ctx.participant.task1_submitted_at = r.rows[0].submitted_at;
+  else ctx.participant.task2_submitted_at = r.rows[0].submitted_at;
   res.json(participantPayload(ctx.participant, ctx.training, true));
 });
 

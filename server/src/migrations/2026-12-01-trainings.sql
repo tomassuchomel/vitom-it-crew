@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS training_participants (
   password_hash       TEXT,
   access_token        TEXT NOT NULL UNIQUE,
   -- Strukturované odpovědi: { intro, self: {role, strengths, weaknesses, opportunity, workingOn},
-  -- swot: {s, w, o, t, plan: [{what, due}]} }. Autosave merguje na BE straně.
+  -- swot: {s, w, o, t}, plan: [{what, due}] }. Autosave merguje na BE straně.
   answers             JSONB NOT NULL DEFAULT '{}'::jsonb,
   task1_submitted_at  TIMESTAMPTZ,
   task2_submitted_at  TIMESTAMPTZ,
