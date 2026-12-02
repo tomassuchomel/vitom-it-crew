@@ -186,7 +186,7 @@ function InviteModal({ trainingId, onClose, onSent }) {
   };
 
   return (
-    <Modal onClose={onClose} title="Rozeslat pozvánku">
+    <Modal open onClose={onClose} title="Rozeslat pozvánku">
       <div className="space-y-4">
         <div>
           <div className="text-xs font-medium text-ink-600 mb-1">Interní uživatelé</div>

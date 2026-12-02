@@ -139,7 +139,7 @@ function CreateModal({ onClose, onCreated }) {
   };
 
   return (
-    <Modal onClose={onClose} title="Nové školení">
+    <Modal open onClose={onClose} title="Nové školení">
       <form onSubmit={submit} className="space-y-4">
         <div>
           <label className="text-xs font-medium text-ink-600">Název</label>
